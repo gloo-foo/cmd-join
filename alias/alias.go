@@ -1,7 +1,7 @@
 // Package alias provides unprefixed names for the join command's public API.
 //
 //	import join "github.com/gloo-foo/cmd-join/alias"
-//	join.Join(join.Input{...}, join.Separator(","))
+//	join.Join(second, join.Separator(","))
 package alias
 
 import (
@@ -10,14 +10,13 @@ import (
 	command "github.com/gloo-foo/cmd-join"
 )
 
-// Join re-exports the constructor.
-func Join(opts ...any) gloo.Command[[]byte, []byte] { return command.Join(opts...) }
+// Option is one setting of [Join].
+type Option = command.Option
 
-// Fs re-exports the filesystem option for File positionals.
-type Fs = command.JoinFs
-
-// Input is the second input supplied as raw lines.
-type Input = command.JoinInput
+// Join joins the lines of two sorted inputs; see the command package.
+func Join(second gloo.Source[[]byte], options ...Option) gloo.Command[[]byte, []byte] {
+	return command.Join(second, options...)
+}
 
 // Separator is the -t field separator.
 type Separator = command.JoinSeparator

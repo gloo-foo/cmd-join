@@ -4,41 +4,18 @@ import (
 	"slices"
 	"testing"
 
+	gloo "github.com/gloo-foo/framework"
 	"github.com/gloo-foo/testable"
 
 	join "github.com/gloo-foo/cmd-join/alias"
 )
 
-// The alias package re-exports the constructor and flag types under unprefixed
-// names. A mis-wired re-export (Join bound to the wrong function, or Separator
-// bound to the wrong type) compiles cleanly, so only behavior can prove the
-// wiring. Each test exercises one re-export through observable output.
-
-func assertLines(t *testing.T, got, want []string) {
-	t.Helper()
-	if !slices.Equal(got, want) {
-		t.Fatalf("got %q, want %q", got, want)
+// The alias package gives the names of the command package without their
+// prefix. A wrong name compiles, so the test checks the output of each name.
+func TestAlias(t *testing.T) {
+	options := []join.Option{join.Separator(",")}
+	got, err := testable.TestLines(join.Join(gloo.SliceSource([][]byte{[]byte("a b,x")}), options...), "a b,1\n")
+	if err != nil || !slices.Equal(got, []string{"a b,1,x"}) {
+		t.Errorf("got %q, %v", got, err)
 	}
-}
-
-func TestAlias_JoinPairsOnFirstField(t *testing.T) {
-	// input1 is the upstream stream; input2 is supplied via the re-exported
-	// Input type. Keys a and b pair; the default separator is a single space.
-	input2 := join.Input{[]byte("a x"), []byte("b y")}
-	lines, err := testable.TestLines(join.Join(input2), "a 1\nb 2\n")
-	if err != nil {
-		t.Fatal(err)
-	}
-	assertLines(t, lines, []string{"a 1 x", "b 2 y"})
-}
-
-func TestAlias_SeparatorChangesField(t *testing.T) {
-	// The re-exported Separator type must rebind the field delimiter to a comma
-	// for both the key split and the output rendering.
-	input2 := join.Input{[]byte("a,x"), []byte("b,y")}
-	lines, err := testable.TestLines(join.Join(input2, join.Separator(",")), "a,1\nb,2\n")
-	if err != nil {
-		t.Fatal(err)
-	}
-	assertLines(t, lines, []string{"a,1,x", "b,2,y"})
 }

@@ -1,208 +1,140 @@
+// Package command provides join, which joins the lines of two sorted inputs on
+// their first field.
 package command
 
 import (
-	"bufio"
 	"bytes"
 	"context"
-	"errors"
-	"io"
+	"slices"
 
-	"github.com/destel/rill"
 	gloo "github.com/gloo-foo/framework"
-	"github.com/spf13/afero"
+	"github.com/gloo-foo/framework/patterns"
 )
 
-// JoinInput supplies the second input as raw lines, taking precedence over any
-// second positional file path.
-type JoinInput [][]byte
-
-// lines is one decoded input: the sorted lines join reads.
-type lines [][]byte
-
-// row is one input line split on the separator into its join key (first field)
-// and the remaining fields (already without the separator that followed the
-// key). A line with no separator has an empty rest.
-type row struct {
-	key  []byte
-	rest []byte
+// Join joins the lines of its input, which is the first file of join, with the
+// lines of second. Both are sorted by the bytes of their first field, the key.
+//
+//   - J1: The output has one line for each two lines with the same key: the key,
+//     the other fields of the first line, and the other fields of the second
+//     line. A line without a partner is not in the output.
+//   - J2: Without a JoinSeparator, blanks (spaces and tabs) separate the fields.
+//     Blanks at the start of a line have no effect, and one space separates the
+//     fields of the output.
+//   - J3: With a JoinSeparator (-t), each separator ends a field, so fields can
+//     be empty. The output has the same separator.
+//   - J4: An input that is not sorted fails with [patterns.ErrOrder], as
+//     [patterns.Align] defines it for the keys.
+//   - J5: Memory depends on the most lines with one key, not on the length of
+//     the inputs.
+//
+// Use gloo.ByteFileSource for a second input that is a file.
+func Join(second gloo.Source[[]byte], options ...Option) gloo.Command[[]byte, []byte] {
+	s := gloo.Configure(Settings{}, options...)
+	aligned := gloo.Pipe(s.groups(), patterns.Align(compareKeys, grouped{lines: second, settings: s}))
+	return gloo.Pipe(gloo.Pipe(aligned, patterns.Expand(matches)), patterns.Expand(s.render))
 }
 
-// Join compares two sorted line streams on their common first field and emits
-// one output line per matching pair: the key, the rest of the line1 row, then
-// the rest of the line2 row, separated by the field separator. Lines without a
-// pair in the other input are omitted (GNU default).
-//
-// Opts:
-//   - 1st positional file/Reader: input1 (overrides the upstream stream).
-//   - 2nd positional file/Reader: input2.
-//   - JoinInput: input2 as raw lines (highest precedence for input2).
-//   - JoinSeparator (-t): the field separator (defaults to a single space).
-//   - JoinFs: filesystem used to open File positionals (defaults to the OS).
-func Join(opts ...any) gloo.Command[[]byte, []byte] {
-	f, rest := foldOptions(opts)
-	params := gloo.NewParameters[gloo.File, struct{}](rest...)
-	src := newSources(f, params.Positional)
-	sep := f.separator.value()
-	return gloo.FuncCommand[[]byte, []byte](func(ctx context.Context, in gloo.Stream[[]byte]) gloo.Stream[[]byte] {
-		return gloo.GenerateFrom(ctx, in, func(_ context.Context, send func([]byte) bool, sendErr func(error)) {
-			run(send, sendErr, src, in, sep)
-		})
+// row is the fields of one line.
+type row [][]byte
+
+// key returns the first field. A line without fields has an empty key.
+func (r row) key() []byte {
+	if len(r) == 0 {
+		return nil
+	}
+	return r[0]
+}
+
+// rest returns the fields after the key.
+func (r row) rest() row {
+	if len(r) == 0 {
+		return nil
+	}
+	return r[1:]
+}
+
+// group is adjacent rows with one key.
+type group []row
+
+// compareKeys orders two groups, which have at least one row.
+func compareKeys(a, b group) int { return bytes.Compare(a[0].key(), b[0].key()) }
+
+// match is a row of the first input with the rows of the second one that have
+// its key.
+type match struct {
+	first  row
+	second group
+}
+
+// matches returns the matches of a pair of groups. A group without a partner
+// has no matches, or matches without rows.
+func matches(p patterns.Pair[group]) ([]match, error) {
+	out := make([]match, len(p.Left))
+	for i, first := range p.Left {
+		out[i] = match{first: first, second: p.Right}
+	}
+	return out, nil
+}
+
+// render returns the output lines of a match.
+func (s Settings) render(m match) ([][]byte, error) {
+	out := make([][]byte, len(m.second))
+	for i, second := range m.second {
+		out[i] = s.join(m.first, second)
+	}
+	return out, nil
+}
+
+// join returns the output line of two rows with the same key.
+func (s Settings) join(first, second row) []byte {
+	separator := s.separator
+	if separator == "" {
+		separator = " "
+	}
+	return bytes.Join(slices.Concat(row{first.key()}, first.rest(), second.rest()), []byte(separator))
+}
+
+// split returns the fields of a line.
+func (s Settings) split(line []byte) row {
+	if s.separator == "" {
+		return bytes.FieldsFunc(line, func(r rune) bool { return r == ' ' || r == '\t' })
+	}
+	return bytes.Split(line, []byte(s.separator))
+}
+
+// groups cuts lines into the groups of adjacent lines with one key.
+func (s Settings) groups() gloo.Command[[]byte, group] {
+	return patterns.Scan(func() (func([]byte) ([]group, error), func() ([]group, error)) {
+		var current group
+		step := func(line []byte) ([]group, error) {
+			next := group{s.split(line)}
+			if len(current) > 0 && compareKeys(current, next) == 0 {
+				current = append(current, next...)
+				return nil, nil
+			}
+			ended := current
+			current = next
+			return ended.asOutput(), nil
+		}
+		return step, func() ([]group, error) { return current.asOutput(), nil }
 	})
 }
 
-// run loads both inputs and emits the joined pairs, forwarding any load error.
-func run(send func([]byte) bool, sendErr func(error), src sources, in gloo.Stream[[]byte], sep separator) {
-	input1, input2, err := src.load(in)
-	if err != nil {
-		sendErr(err)
-		return
+// asOutput returns the group as the output of a step: nothing if it is empty.
+func (g group) asOutput() []group {
+	if len(g) == 0 {
+		return nil
 	}
-	joiner{send: send, sep: sep}.merge(rowsOf(input1, sep), rowsOf(input2, sep))
+	return []group{g}
 }
 
-// rowsOf splits every input line into a join key and its remaining fields.
-func rowsOf(in lines, sep separator) []row {
-	out := make([]row, len(in))
-	for i, line := range in {
-		out[i] = sep.split(line)
-	}
-	return out
+// grouped is a source of the groups of lines.
+type grouped struct {
+	lines    gloo.Source[[]byte]
+	settings Settings
 }
 
-// sources resolves the two join inputs from opts, positionals, and the upstream
-// stream. It is an immutable value built once per Join call.
-type sources struct {
-	fs             afero.Fs
-	positionals    []any
-	explicitInput2 lines
-	hasExplicit2   bool
-}
-
-// newSources resolves the folded options and classified positionals into the
-// input sources.
-func newSources(f flags, positionals []any) sources {
-	return sources{
-		fs:             f.fs.value(),
-		positionals:    positionals,
-		explicitInput2: f.input2,
-		hasExplicit2:   f.hasInput2,
-	}
-}
-
-// load resolves input1 then input2.
-func (s sources) load(in gloo.Stream[[]byte]) (lines, lines, error) {
-	input1, err := s.loadInput1(in)
-	if err != nil {
-		return nil, nil, err
-	}
-	input2, err := s.loadInput2()
-	if err != nil {
-		return nil, nil, err
-	}
-	return input1, input2, nil
-}
-
-// loadInput1 reads the first positional, falling back to the upstream stream.
-func (s sources) loadInput1(in gloo.Stream[[]byte]) (lines, error) {
-	if len(s.positionals) >= 1 {
-		return s.readPositional(s.positionals[0])
-	}
-	got, err := rill.ToSlice(in.Chan())
-	return lines(got), err
-}
-
-// loadInput2 prefers an explicit JoinInput, else the second positional, else
-// nothing.
-func (s sources) loadInput2() (lines, error) {
-	switch {
-	case s.hasExplicit2:
-		return s.explicitInput2, nil
-	case len(s.positionals) >= 2:
-		return s.readPositional(s.positionals[1])
-	default:
-		return nil, nil
-	}
-}
-
-// readPositional decodes one positional argument into lines. The framework
-// guarantees every positional is a gloo.File path or an io.Reader (see
-// gloo.NewParameters), so those two cases are exhaustive.
-func (s sources) readPositional(positional any) (lines, error) {
-	if name, ok := positional.(gloo.File); ok {
-		return s.readFile(name)
-	}
-	return scanLines(positional.(io.Reader))
-}
-
-// readFile opens a File positional on the injected filesystem and scans it.
-func (s sources) readFile(name gloo.File) (out lines, err error) {
-	f, err := s.fs.Open(string(name))
-	if err != nil {
-		return nil, err
-	}
-	defer func() { err = errors.Join(err, f.Close()) }()
-	return scanLines(f)
-}
-
-// scanLines reads r into a slice of independently-owned line copies.
-func scanLines(r io.Reader) (lines, error) {
-	scanner := bufio.NewScanner(r)
-	var out lines
-	for scanner.Scan() {
-		out = append(out, bytes.Clone(scanner.Bytes()))
-	}
-	return out, scanner.Err()
-}
-
-// joiner emits joined output rows through send using the field separator.
-type joiner struct {
-	send func([]byte) bool
-	sep  separator
-}
-
-// merge walks both sorted inputs, emitting the cross product of every group of
-// rows that share a key. Unpaired groups are skipped (GNU default).
-func (j joiner) merge(rows1, rows2 []row) {
-	i, k := 0, 0
-	for i < len(rows1) && k < len(rows2) {
-		i, k = j.step(rows1, rows2, i, k)
-	}
-}
-
-// step compares the keys at i and k. On a mismatch it advances past the smaller
-// key; on a match it emits the cross product of both equal-key groups and
-// advances past both groups.
-func (j joiner) step(rows1, rows2 []row, i, k int) (int, int) {
-	switch cmp := bytes.Compare(rows1[i].key, rows2[k].key); {
-	case cmp < 0:
-		return i + 1, k
-	case cmp > 0:
-		return i, k + 1
-	default:
-		end1 := groupEnd(rows1, rowIndex(i))
-		end2 := groupEnd(rows2, rowIndex(k))
-		j.emitGroups(rows1[i:end1], rows2[k:end2])
-		return end1, end2
-	}
-}
-
-// emitGroups emits the cross product of two equal-key groups.
-func (j joiner) emitGroups(group1, group2 []row) {
-	for _, r1 := range group1 {
-		for _, r2 := range group2 {
-			j.send(j.sep.join(r1.key, r1.rest, r2.rest))
-		}
-	}
-}
-
-// rowIndex is a position in a sorted row slice.
-type rowIndex int
-
-// groupEnd returns the index just past the run of rows sharing rows[start].key.
-func groupEnd(rows []row, start rowIndex) int {
-	end := int(start) + 1
-	for end < len(rows) && bytes.Equal(rows[end].key, rows[int(start)].key) {
-		end++
-	}
-	return end
+// Stream starts the source.
+func (g grouped) Stream(ctx context.Context) gloo.Stream[group] {
+	return gloo.From(ctx, g.lines, g.settings.groups())
 }
